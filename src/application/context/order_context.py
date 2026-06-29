@@ -7,16 +7,16 @@ import json
 from datetime import datetime
 
 
-from alphovex_sdk.context.orders_context import OrderContext
+from alphovex_sdk.context.order_context import OrderContext
 from alphovex_sdk.models.order import (
     Order,
     OrderType,
     OrderIntent,
     OrderSide,
-    OrderStateEnum
+    OrderStatus
 )
 
-from alphovex_sdk.enums.order import TimeInForce
+from alphovex_sdk.models.order import TimeInForce
 
 from infrastructure.grpc.client import GRPCClient
 from infrastructure.storage.client import StorageClient
@@ -131,7 +131,7 @@ class RuntimeOrderContext(OrderContext):
     def get_recent_orders(self, count: int = 1) -> list[Order]:
         return list(self._orders[-count:])
     
-    def get_today_orders_count(self) -> int:
+    def get_today_order_count(self) -> int:
         return self._today_orders_count
 
     def reset_today_orders_count(self):
@@ -139,7 +139,7 @@ class RuntimeOrderContext(OrderContext):
     
     def update_order_status(
             self, 
-            state: OrderStateEnum, 
+            state: OrderStatus, 
             order_id: str,
             filled_quantity: float | None = None,
             average_fill_price: float | None = None        

@@ -1,35 +1,39 @@
 from __future__ import annotations
 
-from typing import Protocol
+from dataclasses import dataclass
+import numpy as np
 
-class _BarRow(Protocol):
-    ts: int
-    open: float
-    high: float
-    low: float
-    close: float
-    volume: float
+@dataclass
+class _BarRow:
+    ts: np.datetime64
+    open: np.float64
+    high: np.float64
+    low: np.float64
+    close: np.float64
+    volume: np.float64
 
-class _TickRow(Protocol):
+@dataclass
+class _TickRow:
     """
     Internal runtime contract for tick data.
 
     Represents a single trade execution event.
     """
 
-    ts: int
-    price: float
-    volume: float
+    ts: np.datetime64
+    price: np.float64
+    volume: np.float64
 
-class _QuoteRow(Protocol):
+@dataclass
+class _QuoteRow:
     """
     Internal runtime contract for quote data.
 
     Represents a snapshot of market bid/ask liquidity.
     """
 
-    ts: int
-    bid: float
-    ask: float
-    bid_size: float
-    ask_size: float
+    ts: np.datetime64
+    bid_price: np.float64
+    ask_price: np.float64
+    bid_size: np.float64
+    ask_size: np.float64

@@ -19,14 +19,21 @@ class StatusManager:
         
     async def transform(self, new_status: Status):
         if self.is_valid(new_status=new_status):
+            self._logger.platform_info(
+                message="Status updated",
+                old_status=str(self._status),
+                new_status=str(new_status)
+            )
+
             self._status = new_status
+
             await self._report_client.report_status_update(new_status=new_status)
         else:
-            self._logger.error(
+            self._logger.platform_error(
                 message="Invalid status transformation",
-                status=str(new_status)
+                old_status=str(self._status),
+                new_status=str(new_status)
             )
-            raise ValueError(f"Invalid status transformation: {str(new_status)}")
 
     def is_valid(self, new_status: Status) -> bool:
         return new_status in self._valid_transforms.get(self._status, set())
@@ -34,17 +41,17 @@ class StatusManager:
     def _make_valid_transform_status_pairs(self) -> dict[Status, set[Status]]:
         pairs :dict[Status, set[Status]] = {}
         
-        statuss_from_initializing = {Status.STARTING, Status.FAILED, Status.STOPPING}
-        pairs[Status.INITIALIZING] = statuss_from_initializing
+        status_from_initializing = {Status.STARTING, Status.FAILED, Status.STOPPING}
+        pairs[Status.INITIALIZING] = status_from_initializing
         
-        statuss_from_starting = {Status.RUNNING, Status.FAILED, Status.STOPPING}
-        pairs[Status.STARTING] = statuss_from_starting
+        status_from_starting = {Status.RUNNING, Status.FAILED, Status.STOPPING}
+        pairs[Status.STARTING] = status_from_starting
 
-        statuss_from_running = {Status.STOPPING, Status.DEGRADED, Status.FAILED, Status.COMPLETED}
-        pairs[Status.RUNNING] = statuss_from_running
+        status_from_running = {Status.STOPPING, Status.DEGRADED, Status.FAILED, Status.COMPLETED}
+        pairs[Status.RUNNING] = status_from_running
 
-        statuss_from_stopping = {Status.STOPPED, Status.FAILED}
-        pairs[Status.STOPPING] = statuss_from_stopping
+        status_from_stopping = {Status.STOPPED, Status.FAILED}
+        pairs[Status.STOPPING] = status_from_stopping
 
         return pairs
 

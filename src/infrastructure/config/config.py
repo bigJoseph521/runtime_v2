@@ -19,6 +19,7 @@ class RuntimeConfig:
         self.risk_grpc_IP : str | None = None
         
         self.SDS_base_url : str | None = None
+        self.HDS_base_url : str | None = None
         self.http_timeout: int | None = None
         
         self.md_redis_url: str | None = None
@@ -45,6 +46,7 @@ class RuntimeConfig:
         self.risk_grpc_IP = os.getenv("SWR_RISK_GRPC_TARGET", "127.0.0.1:51051")
         
         self.SDS_base_url = os.getenv("STRATEGY_DEPLOYMENT_SERVICE_BASE_URL", "http://127.0.0.1:5010")
+        self.HDS_base_url = os.getenv("HISTORICAL_DATA_SERVICE_BASE_URL", "http://127.0.0.1:5020")
         self.http_timeout = os.getenv("HTTP_TIMEOUT", 10)
         
         self.md_redis_url = os.getenv("SWR_MARKET_DATA_REDIS_URL", "redis://127.0.0.1:6379/")

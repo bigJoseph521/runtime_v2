@@ -1,31 +1,39 @@
 from __future__ import annotations
 
-import re
-import sys
-from typing import TypedDict
-from pathlib import Path
 import hashlib
+import os
+import re
 import subprocess
-from dataclasses import dataclass, asdict
-import json
+import sys
 
-def file_sha256(path):
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        while chunk := f.read(8192):
-            h.update(chunk)
-    return h.hexdigest()
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
 
-def sha256_check(file_path: str, value: str) -> bool:
+
+def file_sha256(path: str | Path) -> str:
+    digest = hashlib.sha256()
+
+    with Path(path).open("rb") as file:
+        while chunk := file.read(8192):
+            digest.update(chunk)
+
+    return digest.hexdigest()
+
+
+def sha256_check(file_path: str | Path, value: str) -> bool:
     return file_sha256(file_path) == value
 
-# We use mypy to check SDK compatibility
+
+# Example mypy output:
+# sma_crossover.py:12:5: error: Incompatible types in assignment
 MYPY_ERROR_REGEX = re.compile(
-    r"^(?P<file>.*):"
+    r"^(?P<file>.*?):"
     r"(?P<row>\d+):"
     r"(?:(?P<column>\d+):)?"
     r"\s*error:\s*"
-    r"(?P<message>.*?)(?:\s+\[[^\]]+\])?$"
+    r"(?P<message>.*?)"
+    r"(?:\s+\[[^\]]+\])?$"
 )
 
 
@@ -37,7 +45,10 @@ class TypeCheckError:
     row: int
     column: int | None
 
-def check_folder_with_mypy(folder_path: str | Path) -> str:
+
+def check_folder_with_mypy(
+    folder_path: str | Path,
+) -> list[dict[str, Any]]:
     folder = Path(folder_path).resolve()
 
     if not folder.is_dir():
@@ -48,7 +59,7 @@ def check_folder_with_mypy(folder_path: str | Path) -> str:
             row=0,
             column=None,
         )
-        return json.dumps([asdict(error)], indent=2)
+        return [asdict(error)]
 
     excluded_directories = {
         ".git",
@@ -69,7 +80,29 @@ def check_folder_with_mypy(folder_path: str | Path) -> str:
     )
 
     if not python_files:
-        return "[]"
+        return []
+
+    # Expected structure:
+    #
+    # runtime_v2/
+    # ├── alphovex_sdk/
+    # └── strategy/
+    #
+    # folder is runtime_v2/strategy, so folder.parent is runtime_v2.
+    project_root = folder.parent
+
+    environment = os.environ.copy()
+    existing_mypy_path = environment.get("MYPYPATH")
+
+    if existing_mypy_path:
+        environment["MYPYPATH"] = os.pathsep.join(
+            [
+                str(project_root),
+                existing_mypy_path,
+            ]
+        )
+    else:
+        environment["MYPYPATH"] = str(project_root)
 
     result = subprocess.run(
         [
@@ -77,18 +110,20 @@ def check_folder_with_mypy(folder_path: str | Path) -> str:
             "-m",
             "mypy",
 
-            # Ignore mypy.ini, pyproject.toml and setup.cfg so that
-            # external configuration cannot exclude strategy files.
-            "--config-file=",
+            # Ignore external mypy configuration files.
+            "--config-file",
+            os.devnull,
 
-            # Check bodies even when functions have no annotations.
+            # Check function bodies even without annotations.
             "--check-untyped-defs",
 
-            # Support folders that do not contain __init__.py.
+            # Support source folders without __init__.py files.
             "--explicit-package-bases",
 
+            # Use the same Python environment as the runtime.
             "--python-executable",
             sys.executable,
+
             "--show-column-numbers",
             "--hide-error-context",
             "--hide-error-codes",
@@ -97,10 +132,11 @@ def check_folder_with_mypy(folder_path: str | Path) -> str:
             "--no-color-output",
             "--no-incremental",
 
-            # Explicitly pass every Python file to mypy.
+            # Pass every strategy Python file explicitly.
             *(str(path) for path in python_files),
         ],
         cwd=folder,
+        env=environment,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -122,23 +158,23 @@ def check_folder_with_mypy(folder_path: str | Path) -> str:
         if match is None:
             continue
 
+        column_text = match.group("column")
+
         errors.append(
             TypeCheckError(
                 type="TYPE_ERROR",
                 message=match.group("message").strip(),
                 file=match.group("file"),
                 row=int(match.group("row")),
-                column=(
-                    int(match.group("column"))
-                    if match.group("column")
-                    else None
-                ),
+                column=int(column_text) if column_text else None,
             )
         )
 
-    if result.returncode not in (0, 1) or (
-        result.returncode == 1 and not errors
-    ):
+    # Mypy normally returns:
+    # 0 = no errors
+    # 1 = type-checking errors
+    # 2 or higher = mypy execution/configuration failure
+    if result.returncode not in (0, 1):
         errors.append(
             TypeCheckError(
                 type="CHECK_ERROR",
@@ -149,8 +185,15 @@ def check_folder_with_mypy(folder_path: str | Path) -> str:
             )
         )
 
-    return json.dumps(
-        [asdict(error) for error in errors],
-        indent=2,
-        ensure_ascii=False,
-    )
+    elif result.returncode == 1 and not errors:
+        errors.append(
+            TypeCheckError(
+                type="CHECK_ERROR",
+                message=output or "Mypy failed without parseable errors",
+                file=str(folder),
+                row=0,
+                column=None,
+            )
+        )
+
+    return [asdict(error) for error in errors]

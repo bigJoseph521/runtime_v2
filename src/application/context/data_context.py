@@ -15,19 +15,15 @@ from contracts.rows import (
 )
 
 from alphovex_sdk.context.data_context import DataContext
-from alphovex_sdk.models.market_data import Bar, Tick, Quote, DailyStockSummary
+from alphovex_sdk.models.market_data import Bar, Tick, Quote
 from alphovex_sdk.typedefs.aliases import Timeframe
 from alphovex_sdk.context.selector_context import (
-    FinancialFactors,
+    FinancialFactor,
 )
 
 from alphovex_sdk.context.data_context import (
     MAX_BAR_LIMIT,
     MAX_TRADE_LIMIT,
-    NormalizedFields,
-    NormalizedSymbols,
-    FundamentalResult,
-    FundamentalValue
 )
 
 from application.context.data_model import BarRingBuffer, TickRingBuffer
@@ -49,26 +45,29 @@ class RuntimeDataContext(DataContext):
     Strategy code is read-only    
     """
 
-    def __init__(self, config: RuntimeConfig, storage_client: StorageClient):
+    def __init__(
+        self, 
+        storage_client: StorageClient    
+    ):
         self._bar_buffer_size = MAX_BAR_LIMIT
         self._tick_buffer_size = MAX_TRADE_LIMIT
 
-        self._bars = dict[str, dict[str, BarRingBuffer]] = {}
-        self._ticks = dict[str, TickRingBuffer] = {}
+        self._bars : dict[tuple[str, str], BarRingBuffer] = {}
+        self._ticks : dict[str, TickRingBuffer] = {}
         self._quotes: dict[str, _QuoteRow] = {}
         self._bar_completed: dict[tuple[str, Timeframe], bool] = {}
 
         self._storage_client = storage_client
-        self._fundamental_parquet_path = os.getenv("FUNDAMENTAL_PARQUET_PATH", "data/fundamental.parquet")
 
     #--------------------
     # Internal Helpers
     #--------------------
 
-    def _get_bar_buffer(self, symbol: str, tf:str) -> BarRingBuffer:
-        if tf not in self._bars[symbol]:
-            self._bars[symbol][tf] = BarRingBuffer(self._bar_buffer_size)
-        return self._bars[symbol][tf]
+    def _get_bar_buffer(self, symbol: str, tf:str) -> BarRingBuffer | None:
+        key = (symbol, tf)
+        if key not in self._bars:
+            self._bars[key] = BarRingBuffer(self._bar_buffer_size)
+        return self._bars[key]    
 
     def _get_tick_buffer(self, symbol:str) -> TickRingBuffer:
         return self._ticks.setdefault(
@@ -81,6 +80,23 @@ class RuntimeDataContext(DataContext):
         Convert oldest-newest into newest-oldest view.
         """
         return arr[::-1]
+    
+    def _to_float_or_none(
+        self,
+        value: Any,
+    ) -> float | None:
+        if value is None:
+            return None
+
+        try:
+            x = float(value)
+        except (TypeError, ValueError):
+            return None
+
+        if math.isnan(x) or math.isinf(x):
+            return None
+
+        return x
 
     #--------------------
     # Runtime Functions
@@ -96,12 +112,13 @@ class RuntimeDataContext(DataContext):
         if completed:
             buf.append(bar=bar)
         else:
-            buf.update_current_bar(bar=bar)
+            buf.update_current_bar(bar=bar)        
 
     def update_ticks(self, symbol: str, tick:_TickRow):
         buf = self._get_tick_buffer(symbol)
 
         buf.append(tick=tick)
+
 
     #--------------------------
     # SDK Functions
@@ -121,7 +138,7 @@ class RuntimeDataContext(DataContext):
         close = buf.view("close")
         volume = buf.view("volume")
 
-        end = start + count
+        end = min(start + count, buf.size)
 
         ts = ts[start:end]
         open_ = open_[start:end]
@@ -129,21 +146,21 @@ class RuntimeDataContext(DataContext):
         low = low[start:end]
         close = close[start:end]
         volume = volume[start:end]
-
+        
         return tuple(
-           Bar({
-            "ts": int(buf.ts[i]),
-            "open": float(buf.open[i]),
-            "high":float(buf.high[i]),
-            "low": float(buf.low[i]),
-            "close": float(buf.close[i]),
-            "volume": float(buf.volume[i])
-            })
-            for i in range(count)
+            Bar(
+                open = float(open_[i]),
+                high = float(high[i]),
+                low = float(low[i]),
+                close = float(close[i]),
+                volume = float(volume[i]),
+                ts= ts[i].astype("datetime64[ms]").to_list()
+            )
+            for i in range(ts.shape[0])
         )
 
     def latest_trades(self, symbol, *, start, count, limit = None):
-        buf = self._get_tick_buffer(str)
+        buf = self._get_tick_buffer(symbol)
 
         #TODO
         # if buf.size == 0
@@ -153,18 +170,18 @@ class RuntimeDataContext(DataContext):
         price = buf.view("price")
         volume = buf.view("volume")
 
-        end = start + count
+        end = min(start + count, buf.size)
 
         ts = ts[start:end]
         price = price[start:end]
         volume = volume[start:end]
 
         return tuple(
-            Tick({
-            "ts": buf.ts[i],
-            "price": buf.price[i],
-            "volume": buf.volume[i]
-            })
+            Tick(
+                ts= ts[i].astype("datetime64[ms]").to_list(),
+                price= float(price[i]),
+                volume= float(volume[i]) 
+            )
             for i in range(count)
         )
 
@@ -232,6 +249,9 @@ class RuntimeDataContext(DataContext):
     # TODO    
     def quote(self, symbol: str):
         return self._quotes[symbol]
+
+    def update_quote(self, symbol:str, quote: Quote):
+        self._quotes[symbol]=self.quote
     
     def best_bid(self, symbol: str) -> float:
         return self._quotes[symbol].bid
@@ -245,10 +265,25 @@ class RuntimeDataContext(DataContext):
     
     def daily_stock_summary(
         self,
-        date: str,
         symbols: list[str] | str = "ALL"
-    ) -> dict[str, DailyStockSummary | None]:
-        return self._storage_client.get_daily_stock_summary(symbols=symbols, date=date)
+    ) -> tuple[list[str], np.ndarray] | None:
+        date = (datetime.today() - timedelta(days=1)).strftime("%Y-%m-%d")
+        df = self._storage_client.get_daily_stock_summary(date=date)
+
+        if df is None:
+            return None
+        else:
+            if symbols != "ALL":
+                symbol_set = set(symbols)
+                df = df[df["symbol"].isin(symbol_set)]
+            else:
+                symbol_set = set(df["symbol"].unique())
+
+            symbol_list = df["symbol"].tolist()
+
+            ohlcv = df[["open", "high", "low", "close", "volume"]].to_numpy()
+
+            return (symbol_list, ohlcv)
 
     def reference(self, fields, symbols):
         ## TODO
@@ -256,10 +291,34 @@ class RuntimeDataContext(DataContext):
 
     def fundamentals(
         self,
-        fields: FinancialFactors,
+        fields: list[FinancialFactor] | str = "ALL",
         symbols: list[str] | str = "ALL",
-    ) -> FundamentalResult:
-        return self._storage_client.get_fundamentals(fields=fields, symbols=symbols)
+    ) -> tuple[list[str], list[FinancialFactor], np.ndarray] | None:
+
+        df = self._storage_client.get_fundamentals()
+
+        if df is None:
+            print("None")
+            return None
+        
+        if symbols != "ALL":
+            symbol_set = set(symbols)
+            df = df[df["symbol"].isin(symbol_set)]
+        else:
+            symbol_set = set(df["symbol"].unique())
+
+        symbol_list = df["symbol"].to_list()
+
+        if fields != "ALL":
+            cols = [f.value for f in fields]
+            array = df[cols].to_numpy()
+            field_list = fields
+        else:
+            cols = [c for c in df.columns if c != "symbol"]
+            field_list = [FinancialFactor(c) for c in cols]
+            array = df[cols].to_numpy()
+
+        return (symbol_list, field_list, array)
 
     def new_data_handler(
         self,
@@ -271,3 +330,5 @@ class RuntimeDataContext(DataContext):
         elif event["type"] == "quote":
             data = event["payload"]
             self._quotes[data.pop("symbol")] = data
+    
+    

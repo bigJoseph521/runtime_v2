@@ -5,25 +5,7 @@ from pathlib import Path
 import pandas as pd
 import numpy as np
 from typing import Any
-import math
-import duckdb
 import json
-
-from alphovex_sdk.context.selector_context import (
-    SymbolUniverse,
-    FinancialFactor
-)
-
-from alphovex_sdk.context.data_context import (
-    FundamentalValue,
-    FundamentalResult,
-    NormalizedFields,
-    NormalizedSymbols
-)
-
-from alphovex_sdk.models.market_data import (
-    DailyStockSummary
-)
 
 from alphovex_sdk.indicators.base import BatchCalculationData
 
@@ -37,6 +19,7 @@ class StorageClient:
         ):
         self._storage_path = storage_path
         self._market_data_path = market_data_path
+        self._fundamental_parquet_path = f"{market_data_path}/fundamental.parquet"
     
     def store_order(self, record: str):
         with open(self._storage_path + "/orders.jsonl", "a", encoding="utf-8") as f:
@@ -50,7 +33,8 @@ class StorageClient:
         with open(self._storage_path + "/platform_logs.jsonl", "a", encoding="utf-8") as f:
             f.write(record + "\n")
 
-    def get_daily_stock_summary(self,symbols: list[str] | str, date: str) -> tuple[list[str], np.ndarray]:        
+    def get_daily_stock_summary(self, date: str) -> Any: 
+        print(date)       
         path = Path(f"{self._market_data_path}/daily_stock_summary/{date}.parquet")
 
         try:
@@ -74,39 +58,32 @@ class StorageClient:
             ))
             return None
 
-        # filter symbols
-        if symbols is not "ALL":
-            symbol_set = set(symbols)
-            df = df[df["symbol"].isin(symbol_set)]
-        else:
-            symbol_set = set(df["symbol"].unique())
-
-        # ensure stable ordering
-        df = df.sort_values("symbol")
-
-        symbol_list = df["symbol"].tolist()
-
-        ohlcv = df[["open", "high", "low", "close", "volume"]].to_numpy()
-
-        return symbol_list, ohlcv
+        return df
     
     def get_fundamentals(
-        self,
-        fields: list[FinancialFactor],
-        symbols: list[str] | str,
-    ) -> FundamentalResult:
-        normalized_fields = self._normalize_fields(fields)
-        normalized_symbols = self._normalize_symbols(symbols)
+        self
+    ) -> Any:       
+        path = Path(f"{self._market_data_path}/fundamental.parquet")
 
-        if normalized_symbols == SymbolUniverse.ALL:
-            return self._query_all_symbols(
-                fields=normalized_fields,
-            )
+        try:
+            df = pd.read_parquet(path)
+        except FileNotFoundError:
+            self.store_platform_log(to_jsonl_text(
+                log_level="error",
+                message= "Fundamental data no exist"
+            ))
+            return None
 
-        return self._query_selected_symbols(
-            fields=normalized_fields,
-            symbols=normalized_symbols,
-        )
+        if df.empty:
+            self.store_platform_log(to_jsonl_text(
+                log_level="warning",
+                message= "Empty Fundamental Data",
+            ))
+            return None
+
+        return df
+    
+        
 
     def load_batch_calculation_data(
         self,
@@ -207,205 +184,4 @@ class StorageClient:
             return None
 
         return data.get(key, default=default)
-
-    def _normalize_fields(
-        self,
-        fields: list[FinancialFactor],
-    ) -> NormalizedFields:
-        if isinstance(fields, FinancialFactor):
-            return (fields,)
-
-        if not isinstance(fields, (list, tuple)):
-            raise TypeError(
-                "fields must be FinancialFactor or list/tuple of FinancialFactor"
-            )
-
-        if not fields:
-            raise ValueError("fields must not be empty")
-
-        result: list[FinancialFactor] = []
-        seen: set[FinancialFactor] = set()
-
-        for field in fields:
-            if not isinstance(field, FinancialFactor):
-                raise TypeError(
-                    f"Invalid fundamental field: {field!r}"
-                )
-
-            if field in seen:
-                continue
-
-            result.append(field)
-            seen.add(field)
-
-        return tuple(result)
-
-    def _normalize_symbols(
-        self,
-        symbols: list[str] | str,
-    ) -> NormalizedSymbols:
-        if symbols == "ALL":
-            return symbols
-
-        if not isinstance(symbols, list):
-            raise TypeError(
-                "symbols must be list/tuple of strings or SymbolUniverse.ALL"
-            )
-
-        if not symbols:
-            raise ValueError("symbols must not be empty")
-
-        result: list[str] = []
-        seen: set[str] = set()
-
-        for symbol in symbols:
-            if not isinstance(symbol, str):
-                raise TypeError(
-                    f"Invalid symbol: {symbol!r}. Symbol must be str."
-                )
-
-            s = symbol.strip().upper()
-
-            if not s:
-                raise ValueError("symbol must not be empty")
-
-            if s in seen:
-                continue
-
-            result.append(s)
-            seen.add(s)
-
-        return list(result)
-
-    # =========================================================
-    # Query selected symbols
-    # =========================================================
-
-    def _query_selected_symbols(
-        self,
-        *,
-        fields: NormalizedFields,
-        symbols: list[str]
-    ) -> FundamentalResult:
-        result: FundamentalResult = {
-            symbol: {field: None for field in fields}
-            for symbol in symbols
-        }
-
-        if not symbols:
-            return result
-
-        select_columns = self._build_select_columns(fields)
-        placeholders = ", ".join(["?"] * len(symbols))
-
-        query = f"""
-            SELECT
-                "symbol",
-                {select_columns}
-            FROM read_parquet(?)
-            WHERE "symbol" IN ({placeholders})
-        """
-
-        params: list[Any] = [
-            self._fundamental_parquet_path,
-            *symbols,
-        ]
-
-        conn = duckdb.connect(database=":memory:")
-
-        try:
-            rows = conn.execute(query, params).fetchall()
-
-            for row in rows:
-                symbol = str(row[0]).upper()
-
-                if symbol not in result:
-                    continue
-
-                for index, field in enumerate(fields, start=1):
-                    result[symbol][field] = self._to_float_or_none(row[index])
-
-            return result
-
-        finally:
-            conn.close()
-
-    # =========================================================
-    # Query all symbols
-    # =========================================================
-
-    def _query_all_symbols(
-        self,
-        *,
-        fields: NormalizedFields,
-    ) -> FundamentalResult:
-        select_columns = self._build_select_columns(fields)
-
-        query = f"""
-            SELECT
-                "symbol",
-                {select_columns}
-            FROM read_parquet(?)
-        """
-
-        conn = duckdb.connect(database=":memory:")
-
-        try:
-            rows = conn.execute(
-                query,
-                [self._fundamental_parquet_path],
-            ).fetchall()
-
-            result: FundamentalResult = {}
-
-            for row in rows:
-                symbol = str(row[0]).upper()
-                result[symbol] = {}
-
-                for index, field in enumerate(fields, start=1):
-                    result[symbol][field] = self._to_float_or_none(row[index])
-
-            return result
-
-        finally:
-            conn.close()
-
-    # =========================================================
-    # SQL helpers
-    # =========================================================
-
-    def _build_select_columns(
-        self,
-        fields: NormalizedFields,
-    ) -> str:
-        """
-        Safe because fields are SDK enum values, not raw user strings.
-        Quoted because names like "current" may conflict with SQL words.
-        """
-
-        return ", ".join(
-            f'"{field.value}"'
-            for field in fields
-        )
-
-    def _to_float_or_none(
-        self,
-        value: Any,
-    ) -> float | None:
-        if value is None:
-            return None
-
-        try:
-            x = float(value)
-        except (TypeError, ValueError):
-            return None
-
-        if math.isnan(x) or math.isinf(x):
-            return None
-        
-
-
-
-
-    
     

@@ -5,7 +5,6 @@ import pandas as pd
 from datetime import datetime
 
 
-from alphovex_sdk.context.selector_context import list[str] | str, SymbolUniverse
 from alphovex_sdk.models.market_data import DailyStockSummary
 
 

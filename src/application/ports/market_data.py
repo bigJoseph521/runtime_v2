@@ -13,6 +13,18 @@ class MarketDataPort(ABC):
     @abstractmethod
     def set_channels(self, ref: list[tuple[Symbol, Timeframe]]):
         ...
+
+    @abstractmethod
+    def add_channel(self, symbol: Symbol, timeframe: Timeframe):
+        ...
+
+    @abstractmethod
+    def remove_channel(self, symbol: Symbol, timeframe: Timeframe):
+        ...
+
+    @abstractmethod
+    def unsubscribe_all_channels(self):
+        ...
     
     @abstractmethod
     async def start(self):

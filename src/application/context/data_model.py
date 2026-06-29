@@ -13,7 +13,7 @@ class BarRingBuffer:
         self.size = 0
         self.head = 0
 
-        self.ts = np.zeros(capacity, dtype=np.int64)
+        self.ts = np.zeros(capacity, dtype="datetime64[ms]")
         self.open = np.zeros(capacity, dtype=np.float64)
         self.high = np.zeros(capacity, dtype=np.float64)
         self.low = np.zeros(capacity, dtype=np.float64)
@@ -91,7 +91,7 @@ class TickRingBuffer:
         self.head = 0
 
         # Core tick data
-        self.ts = np.zeros(capacity, dtype=np.int64)
+        self.ts = np.zeros(capacity, dtype="datetime64[ms]")
         self.price = np.zeros(capacity, dtype=np.float64)
         self.volume = np.zeros(capacity, dtype=np.float64)
 

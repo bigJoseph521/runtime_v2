@@ -5,6 +5,7 @@ import inspect
 import json
 import logging
 from typing import Any
+from datetime import datetime
 
 import redis.asyncio as redis
 from redis.asyncio.client import PubSub
@@ -14,11 +15,17 @@ from alphovex_sdk.typedefs.aliases import Symbol, Timeframe
 
 from infrastructure.config.config import RuntimeConfig
 
-from infrastructure.redis.helpers import calculate_partition
+from infrastructure.redis.helpers import (
+    calculate_partition, 
+    from_raw_to_quote, 
+    from_raw_to_tick,
+)
 from application.event_handling.external_event_bus import ExternalEventBus, ExternalEventType
 from application.context.logging_context import RuntimeLoggingContext
+from application.ports.market_data import MarketDataPort
+from contracts.rows import _QuoteRow, _TickRow
 
-class RedisMarketDataListener:
+class RedisMarketDataListener(MarketDataPort):
     """
     Asynchronous Redis Pub/Sub market-data listener.
 
@@ -125,17 +132,13 @@ class RedisMarketDataListener:
     # Dynamic channel update
     # ------------------------------------------------------------------
 
-    async def set_channels(
+    async def _apply_targets_locked(
         self,
-        ref: list[tuple[Symbol, Timeframe]],
+        new_targets: set[tuple[Symbol, Timeframe]],
     ) -> None:
         """
-        Dynamically change the required market-data targets.
-
-        The consumer task continues running. New Redis channels are
-        subscribed before unused channels are removed.
+        Apply targets while _connection_lock is already held.
         """
-        new_targets = set(ref)
         new_symbols = {
             symbol
             for symbol, _ in new_targets
@@ -146,65 +149,118 @@ class RedisMarketDataListener:
         )
 
         new_channels = new_tick_channels | new_quote_channels
+        old_channels = self._desired_channels()
 
-        async with self._connection_lock:
-            old_channels = self._desired_channels()
+        channels_to_subscribe = new_channels - old_channels
+        channels_to_unsubscribe = old_channels - new_channels
 
-            channels_to_subscribe = new_channels - old_channels
-            channels_to_unsubscribe = old_channels - new_channels
+        # Save desired state before touching Redis.
+        self._targets = new_targets
+        self._symbols = new_symbols
+        self._tick_channels = new_tick_channels
+        self._quote_channels = new_quote_channels
 
-            # Save desired state first. If Redis fails, reconnection will
-            # subscribe using this latest state.
-            self._targets = new_targets
-            self._symbols = new_symbols
-            self._tick_channels = new_tick_channels
-            self._quote_channels = new_quote_channels
+        if new_channels:
+            self._channels_available.set()
+        else:
+            self._channels_available.clear()
 
-            if new_channels:
-                self._channels_available.set()
-            else:
-                self._channels_available.clear()
+        if not self._is_running:
+            return
 
-            if not self._is_running:
+        try:
+            if self._pubsub is None:
+                if new_channels:
+                    await self._open_connection_locked()
+
                 return
 
-            try:
-                # If there is no current connection, create one and subscribe
-                # to the complete desired channel set.
-                if self._pubsub is None:
-                    if new_channels:
-                        await self._open_connection_locked()
-
-                    return
-
-                # Subscribe first to reduce the gap during a target change.
-                if channels_to_subscribe:
-                    await self._pubsub.subscribe(
-                        *channels_to_subscribe,
-                    )
-
-                if channels_to_unsubscribe:
-                    await self._pubsub.unsubscribe(
-                        *channels_to_unsubscribe,
-                    )
-
-                self._logger.platform_info(
-                    message="Market data redis channel updated",
-                    subscribed=channels_to_subscribe,
-                    unsubscribed=channels_to_unsubscribe,
+            # Subscribe first to minimize the transition gap.
+            if channels_to_subscribe:
+                await self._pubsub.subscribe(
+                    *channels_to_subscribe,
                 )
 
-            except (RedisError, OSError) as exc:
-                self._logger.warning(
-                    message = "Redis subscription update failed",
-                    subscribed=channels_to_subscribe,
-                    unsubscribed=channels_to_unsubscribe,
-                    exception=str(exc)
+            if channels_to_unsubscribe:
+                await self._pubsub.unsubscribe(
+                    *channels_to_unsubscribe,
                 )
 
-                # The desired channel state remains saved.
-                # The consumer will establish a new connection.
-                await self._close_connection_locked()
+            self._logger.platform_info(
+                message="Market-data Redis channels updated",
+                subscribed=channels_to_subscribe,
+                unsubscribed=channels_to_unsubscribe,
+            )
+
+        except (RedisError, OSError) as exc:
+            self._logger.platform_warning(
+                message="Redis subscription update failed",
+                subscribed=channels_to_subscribe,
+                unsubscribed=channels_to_unsubscribe,
+                exception=str(exc),
+            )
+
+            await self._close_connection_locked()
+            
+    async def add_channel(
+        self,
+        symbol: Symbol,
+        timeframe: Timeframe,
+        _
+    ) -> None:
+        target = (symbol, timeframe)
+
+        async with self._connection_lock:
+            if target in self._targets:
+                return
+
+            new_targets = set(self._targets)
+            new_targets.add(target)
+
+            await self._apply_targets_locked(new_targets)
+
+            self._logger.platform_info(
+                message="Add channel requested for indicator registration",
+                symbol=symbol,
+                timeframe=timeframe,
+            )
+
+    async def remove_channel(
+        self,
+        symbol: Symbol,
+        timeframe: Timeframe,
+        _: int | None = None
+    ) -> None:
+        target = (symbol, timeframe)
+
+        async with self._connection_lock:
+            if target not in self._targets:
+                return
+
+            new_targets = set(self._targets)
+            new_targets.remove(target)
+
+            await self._apply_targets_locked(new_targets)
+
+    async def unsubscribe_all_channels(self) -> None:
+        """
+        Remove every market-data target and unsubscribe all Redis channels.
+
+        The listener remains running. It waits asynchronously until a new
+        target is added through add_channel() or set_channels().
+        """
+        async with self._connection_lock:
+            if not self._targets and not self._desired_channels():
+                return
+
+            await self._apply_targets_locked(set())
+
+    async def set_channels(
+        self,
+        ref: list[tuple[Symbol, Timeframe]],
+    ) -> None:
+        async with self._connection_lock:
+            await self._apply_targets_locked(set(ref))
 
     async def update_targets(
         self,
@@ -249,7 +305,7 @@ class RedisMarketDataListener:
             self._redis = redis_client
             self._pubsub = pubsub
 
-            self._logger.info(
+            self._logger.platform_info(
                 message="Redis market-data connection opened"
             )
 
@@ -409,14 +465,16 @@ class RedisMarketDataListener:
     async def _publish_event(
         self,
         event_type: str,
+        symbol: str,
         payload: dict[str, Any],
     ) -> None:
         result = self._event_bus.publish(
             {
                 "type": event_type,
+                "symbol": symbol,
                 "payload": payload,
             }
-        )
+        )        
 
         # Supports either a synchronous or asynchronous event bus.
         if inspect.isawaitable(result):
@@ -430,7 +488,6 @@ class RedisMarketDataListener:
             return
 
         channel = message.get("channel")
-
         if isinstance(channel, bytes):
             try:
                 channel = channel.decode("utf-8")
@@ -439,7 +496,6 @@ class RedisMarketDataListener:
 
         if not isinstance(channel, str):
             return
-
         payload = self._decode_payload(
             message.get("data"),
         )
@@ -450,7 +506,7 @@ class RedisMarketDataListener:
                 channel,
             )
             return
-
+        
         symbol = payload.get("symbol")
 
         if not isinstance(symbol, str):
@@ -459,17 +515,24 @@ class RedisMarketDataListener:
         # Several symbols can share the same partition channel.
         if symbol not in self._symbols:
             return
+        
+        print(f"------{channel}")
+        print(payload)
 
         if channel.startswith(self._quote_prefix):
+            new_quote = from_raw_to_quote(payload)
             await self._publish_event(
                 event_type=ExternalEventType.QUOTE,
-                payload=payload,
+                symbol=symbol,
+                payload= new_quote
             )
 
         elif channel.startswith(self._tick_prefix):
+            new_tick = from_raw_to_tick(payload)
             await self._publish_event(
                 event_type=ExternalEventType.TICK,
-                payload=payload,
+                symbol=symbol,
+                payload=new_tick
             )
 
     # ------------------------------------------------------------------
@@ -511,7 +574,7 @@ class RedisMarketDataListener:
                         except asyncio.CancelledError:
                             raise
 
-                        except Exception:
+                        except Exception as exc:
                             # A malformed payload or event-bus failure must
                             # not permanently terminate Redis consumption.
                             self._logger.platform_warning(
@@ -540,7 +603,7 @@ class RedisMarketDataListener:
             raise
 
         finally:
-            self._logger.info(
+            self._logger.platform_info(
                 message="Redis market-data consumer stopped"
             )
 
@@ -583,23 +646,63 @@ class RedisMarketDataListener:
             if not self._is_running and self._task is None:
                 return
 
+            self._logger.platform_info(
+                message="Stopping Redis market-data listener",
+            )
+
             self._is_running = False
 
-            # Wake the consumer if it is waiting with no channels.
+            # Wake _consume() if it is waiting for channels.
             self._channels_available.set()
 
             task = self._task
             self._task = None
 
             if task is not None:
+                self._logger.platform_info(
+                    message="Cancelling Redis market-data consumer",
+                )
+
                 task.cancel()
 
                 try:
-                    await task
+                    await asyncio.wait_for(
+                        task,
+                        timeout=5.0,
+                    )
                 except asyncio.CancelledError:
                     pass
+                except asyncio.TimeoutError:
+                    self._logger.platform_warning(
+                        message="Redis consumer did not stop within timeout",
+                    )
+                except Exception as exc:
+                    self._logger.platform_warning(
+                        message="Redis consumer failed during shutdown",
+                        exception=str(exc),
+                    )
 
-            async with self._connection_lock:
-                await self._close_connection_locked()
+            self._logger.platform_info(
+                message="Closing Redis market-data connection",
+            )
+
+            try:
+                await asyncio.wait_for(
+                    self._close_connection_safely(),
+                    timeout=5.0,
+                )
+            except asyncio.TimeoutError:
+                self._logger.platform_warning(
+                    message="Redis connection close timed out",
+                )
 
             self._channels_available.clear()
+
+            self._logger.platform_info(
+                message="Redis market-data listener stopped",
+            )
+
+
+    async def _close_connection_safely(self) -> None:
+        async with self._connection_lock:
+            await self._close_connection_locked()

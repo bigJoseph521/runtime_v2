@@ -6,7 +6,7 @@ from alphovex_sdk.context.position_context import PositionContext
 
 
 class RuntimePositionContext(PositionContext):
-    def __init__(self):
+    def __init__(self, positions: list[Position]):
         self._positions = list[Position]
     
     def get_all_positions(self):

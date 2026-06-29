@@ -6,6 +6,8 @@ from pathlib import Path
 from typing import Any
 import yaml
 
+import asyncio
+
 from alphovex_sdk.context.params_context import ParamsContext
 from alphovex_sdk.errors.validation import InvalidValueError
 
@@ -59,7 +61,9 @@ class RuntimeParamsContext(ParamsContext):
                 message="Invalid param detected",
                 invalid_params=list(paramDict.keys() - self._params.keys())
             )
-            self._status_manager.transform(new_status=Status.FAILED)
+            asyncio.create_task(
+                self._status_manager.transform(new_status=Status.FAILED)
+            )
     
     def get_params(self, *keys) -> tuple[Any, ...]:
         missing = [k for k in keys if k not in self._params]
@@ -68,7 +72,9 @@ class RuntimeParamsContext(ParamsContext):
                 message="Not defined Params",
                 invalid_params=missing
             )
-            self._status_manager.transform(new_status=Status.FAILED)
+            asyncio.create_task(
+                self._status_manager.transform(new_status=Status.FAILED)
+            )
             raise KeyError(f"Missing parameters: {missing}")
 
         return tuple(self._params[k] for k in keys)
